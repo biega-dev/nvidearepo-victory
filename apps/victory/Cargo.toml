@@ -27,6 +27,8 @@ walkdir.workspace = true
 agility = []
 # Use the app-local 1.614.x runtime already installed with the RTX 3070 build.
 agility-614 = ["agility"]
+# The downloadable Ryzen 3700X / RTX 3070 edition starts its measured profile on double click.
+rtx3070-release = ["agility-614", "victory-core/portable"]
 # Sample only this process's threads without changing the graphics hot path.
 cpu-profile = ["victory-loader/diagnostics"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

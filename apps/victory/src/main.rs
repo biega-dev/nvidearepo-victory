@@ -210,7 +210,13 @@ fn main() -> Result<()> {
     }
     // Started with nothing after its name (a double click): play.
     let bare = std::env::args_os().len() == 1;
-    let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
+    let cli = if bare && cfg!(all(windows, feature = "rtx3070-release")) {
+        Cli::parse_from(["victory", "play", "--rtx3070"])
+    } else if bare && cfg!(windows) {
+        Cli::parse_from(["victory", "play"])
+    } else {
+        Cli::parse()
+    };
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]

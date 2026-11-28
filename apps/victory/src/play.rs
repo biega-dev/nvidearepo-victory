@@ -99,6 +99,9 @@ pub(crate) struct Play {
     /// The title's executable. Without it: `game_scarlett_master.exe` beside
     /// this program, else in the current folder.
     exe: Option<PathBuf>,
+    /// Use the measured Ryzen 7 3700X / RTX 3070 settings. F1 choices are saved separately.
+    #[arg(long)]
+    rtx3070: bool,
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
@@ -107,7 +110,7 @@ pub(crate) struct Play {
     /// output and scene made for 5120x1440 (32:9), the interface kept 16:9 in the
     /// middle (VICTORY_DISPLAY_WIDE; another size: --set VICTORY_DISPLAY_WIDE=2560x1080
     /// with --res 1440); ultrawide: the same at 3440x1440 (21:9).
-    #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
+    #[arg(long, default_value = "1440", default_value_if("rtx3070", "true", "1080to1440"), value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
@@ -120,7 +123,7 @@ pub(crate) struct Play {
     #[arg(long)]
     no_framegen_ready: bool,
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    #[arg(long, default_value = "1000", default_value_if("rtx3070", "true", "30"), value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
@@ -168,7 +171,7 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s || o.rtx3070, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
@@ -186,6 +189,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .unwrap_or(o.fps);
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    if o.rtx3070 {
+        for (key, value) in parse_menu(include_str!("rtx3070-settings.txt")) {
+            if value.is_empty() {
+                s.remove(&key);
+            } else {
+                s.insert(key, value);
+            }
+        }
+    }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
@@ -213,7 +225,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
         if framegen {
             framegen_x = Some(times);
-        } else if !o.no_framegen_ready {
+        } else if !(o.no_framegen_ready || o.rtx3070) {
             framegen_x = Some(0); // ready, off
         }
         if let Some(x) = framegen_x {
@@ -288,6 +300,7 @@ fn fetch(to: &Path) -> Result<()> {
     let script = to.join("get-nvidia-sdks.ps1");
     std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
     let status = std::process::Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
@@ -359,9 +372,22 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // (Windows' own long form `\\?\C:\...` back to the plain one.)
     let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
 
+    #[cfg(feature = "rtx3070-release")]
+    {
+        // Install Microsoft's pinned runtime before the first device is created.
+        // The separate SDK directory also works beside another edition of VIctory.
+        let status = std::process::Command::new("powershell.exe")
+            .current_dir(&here)
+            .env_remove("PSModulePath")
+            .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../../../scripts/rtx3070-runtime.ps1")])
+            .status()
+            .context("starting Windows PowerShell to prepare Direct3D 12")?;
+        anyhow::ensure!(status.success(), "could not prepare the Direct3D runtime beside {}", program.display());
+    }
+
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-    let menu_file = home.join("victory-settings.txt");
+    let menu_file = home.join(if o.rtx3070 { "victory-settings-rtx3070.txt" } else { "victory-settings.txt" });
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let wants_dlss = menu
         .iter()
@@ -380,7 +406,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
     s.insert(
         "VICTORY_MENU_ARGS".to_owned(),
-        format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
+        format!("play {}{}{}", quoted(&exe), if o.rtx3070 { " --rtx3070" } else { "" }, if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
     );
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
@@ -423,6 +449,7 @@ mod tests {
     fn options() -> Play {
         Play {
             exe: None,
+            rtx3070: false,
             series_s: false,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
@@ -451,6 +478,22 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+    }
+
+    #[test]
+    fn measured_profile_starts_on_series_s_and_keeps_menu_overrides() {
+        use clap::Parser;
+        let crate::Command::Play(o) = crate::Cli::parse_from(["victory", "play", "--rtx3070"]).command else { unreachable!() };
+        let (s, series_s) = settings(&o, &[], Some(Path::new("sdk")));
+        assert!(series_s);
+        assert_eq!(s["VICTORY_FRAME_INTERVAL_US"], "33333");
+        assert_eq!(s["VICTORY_DLSS_MODE"], "quality");
+        assert_eq!(s["VICTORY_MAINTENANCE_BATCHES"], "0");
+        assert_eq!(s["VICTORY_POOL_SMALL"], "1");
+        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_THIN"));
+        let (s, series_s) = settings(&o, &parse_menu("VICTORY_MENU_FPS=60\nVICTORY_MENU_DLSS=off\nVICTORY_MENU_CONSOLE=series-x"), Some(Path::new("sdk")));
+        assert!(!series_s && !s.contains_key("VICTORY_DLSS"));
+        assert_eq!(s["VICTORY_FRAME_INTERVAL_US"], "16667");
     }
 
     #[test]
