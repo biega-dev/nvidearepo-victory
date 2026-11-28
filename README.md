@@ -2,10 +2,15 @@
 
 ## Ryzen 7 3700X and RTX 3070 release
 
-Download [victory.exe](https://github.com/biega-dev/nvidearepo-victory/releases/latest/download/victory.exe),
-put it beside `game_scarlett_master.exe` in your own game folder, and double-click it.
-If you already have a `victory.exe` you want to keep, name the download
-`victory-rtx3070.exe`. Both names start the same profile.
+The Windows binary for `v2026.11.28-rtx3070.1` is on hold. During the
+final launch test, Microsoft Defender detected `Trojan:Win32/Bearfoos.A!ml`
+and quarantined the test executable. The detection has not been independently
+classified. The release remains a draft pending security review.
+
+The intended installation is a single executable beside
+`game_scarlett_master.exe` in the player's own game folder. The
+[releases page](https://github.com/biega-dev/nvidearepo-victory/releases)
+lists public builds.
 
 The release starts in Series S, 1280×720 upscaled to 1920×1080 with DLSS
 Quality, with frame generation off. The 30 FPS setting is a cap. The
