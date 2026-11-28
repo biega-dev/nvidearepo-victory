@@ -185,7 +185,7 @@ pub(super) fn refreshes<'a>(step: &'a Step, once: &mut Once) -> impl Iterator<It
     // decided here, not while iterating, so that the iterator does not hold
     // `once` and a caller can go on using it.
     let one = match step {
-        Step::Refresh(shadow, at, len) => Some((shadow, *at, *len)),
+        Step::Refresh(shadow, at, len, _) => Some((shadow, *at, *len)),
         _ => None,
     };
     let members: &'a [Member] = match step {

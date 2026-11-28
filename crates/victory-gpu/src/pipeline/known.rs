@@ -313,6 +313,11 @@ pub fn keys(dir: &Path) -> Vec<String> {
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
+    // A generated geometry shader changes the native PSO even when the
+    // title's translated vertex and pixel shaders are already in the cache.
+    if std::env::var_os("VICTORY_RECT_WRITTEN_COMPONENTS").is_some_and(|v| v == "1") {
+        h.update(b"rect-written-components");
+    }
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }

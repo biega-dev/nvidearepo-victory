@@ -27,6 +27,8 @@ walkdir.workspace = true
 agility = []
 # Use the app-local 1.614.x runtime already installed with the RTX 3070 build.
 agility-614 = ["agility"]
+# Sample only this process's threads without changing the graphics hot path.
+cpu-profile = ["victory-loader/diagnostics"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

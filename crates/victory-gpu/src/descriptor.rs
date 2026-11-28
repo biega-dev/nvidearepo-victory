@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+mod owners;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -892,6 +894,15 @@ pub(crate) fn constant_slot(
     {
         host.constant_at(index, buffer, gpu, size);
     }
+}
+
+/// Only a host heap already behind a live title heap can own these dynamic
+/// slots. The registry read keeps the heap alive through the CPU writes.
+#[cfg(windows)]
+pub(crate) fn with_constant_heap(heap: usize, f: impl FnOnce(&host::HostHeap)) {
+    with_heap(heap, |heap| {
+        if let Some(Some(host)) = heap.host.get() { f(host); }
+    });
 }
 
 #[cfg(windows)]

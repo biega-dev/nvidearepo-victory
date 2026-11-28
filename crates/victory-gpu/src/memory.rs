@@ -1098,7 +1098,7 @@ impl Memory {
                 // submissions, the note costs the next one a page's look.)
                 if land_sent() {
                     let entry = self.entry(page) as usize;
-                    crate::watch::wrote(entry, 8);
+                    crate::watch::wrote_owned(entry, 8);
                     note_landed(&self.directory.1, entry, entry + 8);
                 }
             }
@@ -1312,7 +1312,7 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
-        crate::watch::wrote(self.entry(page) as usize, 8);
+        crate::watch::wrote_owned(self.entry(page) as usize, 8);
         // The entry goes up with this submission, with the page's bytes
         // ([`land_sent`]).
         if land_sent() {
@@ -1320,7 +1320,21 @@ impl Memory {
             note_landed(&self.directory.1, entry, entry + 8);
             LANDED_BYTES[0].fetch_add(8, std::sync::atomic::Ordering::Relaxed);
         }
+        // Sample before reading the title page. Writes racing that read must
+        // still be newer than the stamp. Only a watched page gets a stamp:
+        // an unknown mapping keeps the ordinary first full refresh.
+        let taken = if place_taken() {
+            crate::watch::writes((page * PAGE) as usize, ((page + 1) * PAGE) as usize, false)
+                .map(|(stamp, _)| stamp)
+        } else {
+            None
+        };
         self.take(page, 0, PAGE as usize, true);
+        if let Some(taken) = taken {
+            // The arena already has the title's full page for the GPU.
+            // Its next bring only has to consider subsequent title writes.
+            self.pages.get_mut(&page).expect("just placed").taken = taken;
+        }
         true
     }
 
@@ -1340,7 +1354,7 @@ impl Memory {
             let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::wrote(held.at + at, n);
+                crate::watch::wrote_owned(held.at + at, n);
                 if land_sent() {
                     note_landed(shadow, held.at + at, held.at + at + n);
                     LANDED_BYTES[0].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1370,7 +1384,7 @@ impl Memory {
                             != std::slice::from_raw_parts(side.add(base + from), to - from)
                     }
             } {
-                crate::watch::wrote(held.at + from, to - from);
+                crate::watch::wrote_owned(held.at + from, to - from);
                 note_landed(shadow, held.at + from, held.at + to);
             }
             shadow.resend(base + from, base + to);
@@ -2182,6 +2196,13 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// With `VICTORY_PLACE_TAKEN=1`, remember the write-watch stamp of the first
+/// full upload of a placed page. Off keeps the original refresh.
+fn place_taken() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACE_TAKEN").is_some_and(|v| v == "1"))
+}
+
 /// The lines of [`Memory::report`], written when this goes out of scope.
 struct Said(Vec<String>);
 
@@ -2699,6 +2720,39 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs D3D12 and a write-watched page"]
+    fn first_placed_page_is_only_refreshed_after_a_new_write() {
+        let bytes = PAGE as usize;
+        let title = crate::upload::reserve(bytes).expect("title page");
+        let page = title as u64 / PAGE;
+        let mut memory = Memory::new().expect("D3D12 memory directory");
+        memory.frame = 1;
+        assert!(memory.another());
+        // SAFETY: the test owns the whole committed page through the last bring.
+        unsafe { (title as *mut u32).write(17) };
+        assert!(memory.place(page));
+        let arena = memory.pages[&page].at as *mut u32;
+        // SAFETY: the independent arena page is live and this test owns Memory.
+        unsafe {
+            assert_eq!(arena.read(), 17);
+            arena.write(29);
+        }
+        memory.frame += 1;
+        memory.bring(page, page + 1);
+        // SAFETY: both mappings are live. The synthetic builder's word must
+        // survive a refresh with no title writes when the stamp is enabled.
+        unsafe {
+            assert_eq!(arena.read(), if place_taken() { 29 } else { 17 });
+            (title as *mut u32).write(41);
+        }
+        memory.frame += 1;
+        memory.bring(page, page + 1);
+        // SAFETY: the same arena page now has the title's newer write.
+        assert_eq!(unsafe { arena.read() }, 41);
+        crate::upload::release(title);
+    }
 
     /// A call is quiet only when its list used every key the long way gives
     /// it: both constant forms (the second only when it builds), the view,

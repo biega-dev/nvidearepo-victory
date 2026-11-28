@@ -13,7 +13,7 @@
 use super::*;
 
 /// A host copy, and the title memory of it (from, to).
-pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64, Option<Box<[super::refresh_ranges::Part]>>);
 
 /// What is being found, until it is.
 pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);

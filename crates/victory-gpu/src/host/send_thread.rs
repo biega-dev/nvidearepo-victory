@@ -1,5 +1,4 @@
-//! `VICTORY_SEND_THREAD=1` (step 5a; the recording on the thread is not
-//! built: any other value is off). A submission sent ahead (`Host::submit`
+//! `VICTORY_SEND_THREAD=1`. A submission sent ahead (`Host::submit`
 //! with `late`) used to end, on the submitting thread (the one named
 //! victory-submit in queue/behind.rs), with ExecuteCommandLists of its
 //! lists, the Signal of its fence value, `awake::sent`, the timeline stamp
@@ -8,9 +7,9 @@
 //! submission. The inline path calls the same [`Job::run`], so the old
 //! behaviour is this code.
 //!
-//! Where the bytes are: none move here. By the time a job exists
-//! `send::take` has frozen what the submission reads, and the lists are
-//! closed. The thread only puts them on the card's queue.
+//! A title job carries closed lists. With `VICTORY_SEND_PREFIX_THREAD=1`
+//! a prefix job can also record its own list from a frozen send allocation.
+//! Neither job accesses the CPU side of a shadow.
 //!
 //! The order rules, which keep the card seeing what it saw before:
 //!
@@ -23,12 +22,14 @@
 //!    wait and every landing goes by completion, so no "sent" flag is kept.
 //! 3. Everything that puts lists on the host queue from the submitting
 //!    thread afterwards must come after this thread's jobs: `Host::card_before`
-//!    calls [`wait_idle`] immediately before it executes its sync list. The
+//!    calls [`wait_idle`] before an inline sync; a queued sync instead goes
+//!    on the same FIFO. A direct relay fetch takes the order lock and calls
+//!    [`wait_prefix`] before issuing its native read. The
 //!    other paths settle first, and a settle waits for the fences, which
 //!    only this thread signals.
-//! 4. The thread always signals: every job's fence value is signalled,
-//!    whatever happened before it (an empty list, a panic, an error), so
-//!    nothing that waits for a flight can wait for good.
+//! 4. A title job signals its reserved fence. A failed prefix aborts the
+//!    run, just like failure to record the inline prefix; title work must
+//!    never execute against stale data, nor be reported as complete.
 //!
 //! The thread never takes the queue-order lock, the submission lock or the
 //! line lock: the submitting thread waits for it in [`wait_idle`] while it
@@ -43,8 +44,7 @@ use std::time::Instant;
 use super::*;
 
 /// Whether submissions sent ahead are sent by [`hand_over`]'s thread
-/// (`VICTORY_SEND_THREAD=1`, only with `late()`). Any other value is off: the
-/// recording on the thread (5b) is not built. Read once.
+/// (`VICTORY_SEND_THREAD=1`, only with `late()`). Read once.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| late() && std::env::var("VICTORY_SEND_THREAD").as_deref() == Ok("1"))
@@ -77,7 +77,12 @@ unsafe impl Send for Job {}
 
 impl Job {
     /// A job for `lists` (cut where `cuts` say), to be followed by `fence`.
-    pub(super) fn new(lists: Vec<Option<ID3D12CommandList>>, cuts: Vec<usize>, fence: u64, sent_as: u64) -> Job {
+    pub(super) fn new(
+        lists: Vec<Option<ID3D12CommandList>>,
+        cuts: Vec<usize>,
+        fence: u64,
+        sent_as: u64,
+    ) -> Job {
         Job {
             lists,
             cuts,
@@ -123,14 +128,47 @@ impl Job {
 /// What the thread and its waiters share.
 struct State {
     /// Jobs not taken by the thread yet, in the order they were handed over.
-    jobs: VecDeque<Job>,
+    jobs: VecDeque<Task>,
     /// Jobs handed over so far.
     handed: u64,
     /// Jobs the thread is finished with (sent, or failed and noted).
     done: u64,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { jobs: VecDeque::new(), handed: 0, done: 0 });
+enum Task {
+    Title(Job),
+    Prefix(prefix::Packet),
+}
+
+// A landing may read the queue epoch under QUEUE_ORDER, while the native
+// send worker never takes that lock. A scheduled-but-unissued prefix must
+// not count as a write preceding a direct-queue fetch.
+static PREFIX_QUEUED: AtomicU64 = AtomicU64::new(0);
+static PREFIX_ISSUED: AtomicU64 = AtomicU64::new(0);
+static PREFIX_FAILED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrefixProgress {
+    Issued,
+    Pending,
+    Failed,
+}
+
+fn prefix_progress(target: u64, issued: u64, failed: u64) -> PrefixProgress {
+    if failed != 0 && failed <= target {
+        PrefixProgress::Failed
+    } else if issued >= target {
+        PrefixProgress::Issued
+    } else {
+        PrefixProgress::Pending
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    jobs: VecDeque::new(),
+    handed: 0,
+    done: 0,
+});
 /// The thread waits here for a job.
 static WORK: Condvar = Condvar::new();
 /// Threads in [`wait_idle`] wait here for `done` to reach `handed`.
@@ -143,7 +181,7 @@ static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Queues `job` for the thread, starting it on the first call. `Err(job)`
 /// gives the job back when the thread could not be made (said once, never
 /// tried again): the caller sends it itself.
-pub(super) fn hand_over(job: Job) -> Result<(), Job> {
+fn start() -> bool {
     static STARTED: OnceLock<bool> = OnceLock::new();
     let started = *STARTED.get_or_init(|| match std::thread::Builder::new().name("victory-send".into()).spawn(worker) {
         Ok(_) => {
@@ -155,15 +193,61 @@ pub(super) fn hand_over(job: Job) -> Result<(), Job> {
             false
         }
     });
-    if !started {
-        return Err(job);
-    }
+    started
+}
+
+fn enqueue(task: Task) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    state.jobs.push_back(job);
+    if let Task::Prefix(p) = &task {
+        PREFIX_QUEUED.store(p.epoch, Ordering::Release);
+    }
+    state.jobs.push_back(task);
     state.handed += 1;
     drop(state);
     WORK.notify_one();
+}
+
+pub(super) fn hand_over(job: Job) -> Result<(), Job> {
+    if !start() {
+        return Err(job);
+    }
+    enqueue(Task::Title(job));
     Ok(())
+}
+
+pub(super) fn hand_over_prefix(packet: prefix::Packet) -> Result<(), prefix::Packet> {
+    if !start() {
+        return Err(packet);
+    }
+    enqueue(Task::Prefix(packet));
+    Ok(())
+}
+
+/// Called while holding QUEUE_ORDER, so another prefix cannot be placed
+/// between the satisfied ticket and the native direct-queue fetch. This
+/// waits for the API Execute, not for GPU/fence completion.
+pub(super) fn wait_prefix() {
+    let target = PREFIX_QUEUED.load(Ordering::Acquire);
+    if PREFIX_ISSUED.load(Ordering::Acquire) >= target {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match prefix_progress(
+            target,
+            PREFIX_ISSUED.load(Ordering::Acquire),
+            PREFIX_FAILED.load(Ordering::Acquire),
+        ) {
+            PrefixProgress::Issued => return,
+            PrefixProgress::Failed => {
+                drop(state);
+                fail(format_args!(
+                    "could not record a prefix preceding a direct-queue fetch"
+                ));
+            }
+            PrefixProgress::Pending => state = IDLE.wait(state).unwrap_or_else(|e| e.into_inner()),
+        }
+    }
 }
 
 /// Returns once the thread has sent everything handed over so far; at once
@@ -172,12 +256,23 @@ pub(super) fn hand_over(job: Job) -> Result<(), Job> {
 /// list comes after the jobs.
 pub(super) fn wait_idle() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // A prefix never advances its issued ticket on failure. Do not return
+    // from an idle wait and allow a caller to issue later work in its place.
+    let ensure_sender = || {
+        if PREFIX_FAILED.load(Ordering::Acquire) != 0 {
+            fail(format_args!(
+                "the native sender could not issue its immutable upload prefix"
+            ));
+        }
+    };
+    ensure_sender();
     if state.handed == state.done {
         return;
     }
     let began = Instant::now();
     while state.handed != state.done {
         state = IDLE.wait(state).unwrap_or_else(|e| e.into_inner());
+        ensure_sender();
     }
     drop(state);
     STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -200,18 +295,46 @@ fn in_order(last: &mut (u64, u64), fence: u64, sent_as: u64) -> bool {
 fn worker() {
     crate::cores::keep_on_fast_cores("victory-send");
     let Some(host) = host() else {
-        fail(format_args!("no host device for the thread that sends submissions (VICTORY_SEND_THREAD=1)"));
+        fail(format_args!(
+            "no host device for the thread that sends submissions (VICTORY_SEND_THREAD=1)"
+        ));
     };
     let mut last = (0u64, 0u64);
     loop {
         // wait for the next job
-        let mut job = {
+        let task = {
             let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(job) = state.jobs.pop_front() {
                     break job;
                 }
                 state = WORK.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let mut job = match task {
+            Task::Title(job) => job,
+            Task::Prefix(packet) => {
+                let epoch = packet.epoch;
+                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| packet.issue(host)));
+                {
+                    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(&outcome, Ok(Ok(()))) {
+                        PREFIX_ISSUED.store(epoch, Ordering::Release);
+                    } else {
+                        PREFIX_FAILED.store(epoch, Ordering::Release);
+                    }
+                    state.done += 1;
+                }
+                IDLE.notify_all();
+                match outcome {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => fail(format_args!(
+                        "an immutable upload prefix could not be recorded ({e})"
+                    )),
+                    Err(_) => fail(format_args!(
+                        "the sender panicked recording an immutable upload prefix"
+                    )),
+                }
             }
         };
         // a job out of order is counted and said a few times, then run
@@ -246,7 +369,9 @@ fn worker() {
         IDLE.notify_all();
         match outcome {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+            Ok(Err(e)) => fail(format_args!(
+                "a submission sent ahead could not be followed by a signal ({e})"
+            )),
             Err(_) => fail(format_args!("the thread that sends submissions panicked")),
         }
     }
@@ -274,6 +399,17 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_fetch_tracks_native_issue_even_across_gaps_and_failure() {
+        use PrefixProgress::*;
+        assert_eq!(prefix_progress(0, 0, 0), Issued);
+        assert_eq!(prefix_progress(17, 11, 0), Pending);
+        assert_eq!(prefix_progress(17, 17, 0), Issued);
+        assert_eq!(prefix_progress(17, 11, 17), Failed);
+        assert_eq!(prefix_progress(23, 11, 17), Failed);
+        assert_eq!(prefix_progress(11, 11, 17), Issued);
+    }
 
     #[test]
     fn rising_fences_are_in_order() {

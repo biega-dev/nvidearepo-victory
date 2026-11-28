@@ -48,10 +48,35 @@ const MAX_SCALARS: u32 = 1024;
 /// primitive id gets the rectangle's number, which the host leaves to the
 /// geometry stage when there is one.
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    // VICTORY_RECT_WRITTEN_COMPONENTS=1: a declared float4 can have only
+    // xy written by the VS. D3D12 rejects a GS which loads its zw as well.
+    // Only host shader instructions change; no vertex bytes move on the CPU.
+    static WRITTEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let written = *WRITTEN.get_or_init(|| std::env::var_os("VICTORY_RECT_WRITTEN_COMPONENTS").is_some_and(|v| v == "1"));
+    rect_list(vs, ps, written)
+}
+
+fn rect_list(vs: &[u8], ps: Option<&[u8]>, written: bool) -> Result<Vec<u8>, ShaderError> {
     let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
         let c = Container::parse(dxil)?;
         match c.part(fourcc) {
-            Some(part) => super::signature(part.data),
+            Some(part) => {
+                let mut elements = super::signature(part.data)?;
+                if fourcc == FourCC::OSG1 {
+                    let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+                    for (n, e) in elements.iter_mut().enumerate() {
+                        let mask = (1 << e.cols) - 1;
+                        // OSG1 encodes components *never* written at byte 25
+                        // of each 32-byte record, in physical register lanes.
+                        e.usage = if written {
+                            (!part.data[base + 32 * n + 25] >> e.col) & mask
+                        } else {
+                            mask
+                        };
+                    }
+                }
+                Ok(elements)
+            }
             None => Ok(Vec::new()),
         }
     };
@@ -72,7 +97,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     }
     let Some(position) = outputs
         .iter()
-        .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
+        .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4 && e.usage == 15)
     else {
         return Err(unsupported("a rectangle list without a four-component position"));
     };
@@ -85,7 +110,6 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             (0, _) => 1,
             _ => 0,
         };
-        e.usage = (1 << e.cols) - 1;
     }
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry {
@@ -127,21 +151,24 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     s.outputs = outputs;
     let b = s.entry;
 
-    // Every input of the three vertices: [element][column][vertex].
-    let mut corners: Vec<Vec<[V; 3]>> = Vec::new();
+    // Only written columns travel from VS through GS. Keep their signature
+    // column numbers even for disjoint masks; PS links at the same registers.
+    let mut corners: Vec<Vec<(u8, [V; 3])>> = Vec::new();
     for id in 0..s.inputs.len() {
         let mut columns = Vec::new();
         for col in 0..s.inputs[id].cols {
-            columns.push([0, 1, 2].map(|vertex| load(&mut s, id, col, vertex)));
+            if s.inputs[id].usage & (1 << col) != 0 {
+                columns.push((col, [0, 1, 2].map(|vertex| load(&mut s, id, col, vertex))));
+            }
         }
         corners.push(columns);
     }
 
     // One positive w, and no two vertices in one place.
     let (x, y, w) = (
-        corners[position][0],
-        corners[position][1],
-        corners[position][3],
+        corners[position][0].1,
+        corners[position][1].1,
+        corners[position][3].1,
     );
     let zero = s.m.f32(0);
     let mut plain = s.m.cmp(b, pred::OGT, w[0], zero);
@@ -173,11 +200,11 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     }
 
     // What the six emitted vertices carry: [element][column][vertex].
-    let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
+    let mut emitted: Vec<Vec<(u8, [V; 6])>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
         let float = s.inputs[id].comp == 9;
         let mut out = Vec::new();
-        for &[p0, p1, p2] in columns {
+        for &(col, [p0, p1, p2]) in columns {
             // The fourth vertex: `a + b - corner`. Integers (flat), and
             // three vertices without a corner, keep the first vertex's
             // value; the second triangle of the latter is then empty.
@@ -198,7 +225,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             let fifth = s.m.select(b, corner[1], p2, fourth);
             let sixth = s.m.select(b, corner[0], p2, p1);
             let sixth = s.m.select(b, corner[1], fourth, sixth);
-            out.push([p0, p1, third, p0, fifth, sixth]);
+            out.push((col, [p0, p1, third, p0, fifth, sixth]));
         }
         emitted.push(out);
     }
@@ -217,11 +244,11 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             } else {
                 "storeOutput.i32"
             };
-            for (col, values) in columns.iter().enumerate() {
+            for &(col, values) in columns {
                 let args = [
                     s.m.i32(id as u32),
                     s.m.i32(0),
-                    s.m.i8(col as u8),
+                    s.m.i8(col),
                     values[vertex],
                 ];
                 s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
@@ -293,7 +320,7 @@ mod tests {
             row: Some(row),
             col: 0,
             cols,
-            usage: 0,
+            usage: (1 << cols) - 1,
             half: false,
         }
     }
@@ -357,7 +384,7 @@ mod tests {
     /// A vertex shader that passes a position and a float4 through, and a
     /// pixel shader that writes the float4.
     #[cfg(windows)]
-    fn pass_through() -> (super::super::HostShader, super::super::HostShader) {
+    fn pass_through(mask: u8) -> (super::super::HostShader, super::super::HostShader) {
         let position = SigElement {
             interp: 4,
             usage: 15,
@@ -365,7 +392,7 @@ mod tests {
         };
         let coord = SigElement {
             interp: 2,
-            usage: 15,
+            usage: mask,
             ..element("TEXCOORD", 0, 0, 9, 1, 4)
         };
         let mut vs = Shader::new(false);
@@ -398,7 +425,14 @@ mod tests {
             for &(from, to) in copies {
                 for col in 0..4 {
                     let args = [s.m.i32(from), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
-                    let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+                    let v = if from != 1 || mask & (1 << col) != 0 {
+                        s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args)
+                    } else if to == 0 {
+                        // The test PS fills unused colour channels itself.
+                        s.m.f32(if col == 3 { 1f32.to_bits() } else { 0 })
+                    } else {
+                        continue;
+                    };
                     let args = [s.m.i32(to), s.m.i32(0), s.m.i8(col), v];
                     s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
                 }
@@ -435,7 +469,7 @@ mod tests {
             eprintln!("no SM 6.6 device; skipped");
             return;
         };
-        let (vs, ps) = pass_through();
+        let (vs, ps) = pass_through(15);
         if let Ok(mut v) = super::super::validator::Validator::load(
             super::super::validator::Validator::default_path().as_deref(),
         ) {
@@ -479,6 +513,45 @@ mod tests {
             let half = draw(None);
             let missing = half.iter().zip(&whole).filter(|(a, b)| a != b).count();
             assert!(missing >= 24, "{name}: only {missing} texels need the stage");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn rectangle_with_partial_vertex_outputs_preserves_the_written_lanes() {
+        use super::super::host::{Draw, Host};
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 device; skipped");
+            return;
+        };
+        // A float4 register with x and z written. Tests a hole as well as
+        // unwritten trailing w; the PS reads only those same two components.
+        let (vs, ps) = pass_through(0b0101);
+        let root = host.root_signature(&vs, &ps).unwrap();
+        let legacy = rect_list(&vs.dxil, Some(&ps.dxil), false).unwrap();
+        let gs = rect_list(&vs.dxil, Some(&ps.dxil), true).unwrap();
+        let rw = |bytes: &[u8], fourcc| {
+            let c = Container::parse(bytes).unwrap();
+            let part = c.part(fourcc).unwrap().data;
+            let base = crate::dxbc::u32_at(part, 4).unwrap() as usize;
+            part[base + 32 + 25] & 15
+        };
+        assert_eq!(rw(&legacy, FourCC::ISG1), 15);
+        assert_eq!(rw(&gs, FourCC::ISG1), 0b0101);
+        assert_eq!(rw(&gs, FourCC::OSG1), 0b1010);
+        let pso = host.pipeline_with_gs(&root, &vs.dxil, Some(&gs), &ps.dxil).unwrap();
+        let vertex = |x: f32, y: f32| [x, y, 0.5, 1.0, x, 9.0, y, 9.0];
+        let vertices = [vertex(-1., 1.), vertex(-1., -1.), vertex(1., 1.)].concat();
+        let pixels = host.draw(&root, &pso, &Draw {
+            roots: Vec::new(), textures: &[], samplers: &[], vertices: &vertices,
+            stride: 32, size: (8, 8), mesh_groups: 0,
+        }).unwrap();
+        assert_eq!(pixels.len(), 64);
+        for (i, pixel) in pixels.iter().enumerate() {
+            let x = (i % 8) as f32;
+            let y = (i / 8) as f32;
+            let want = [(x + 0.5) / 4. - 1., 0., 1. - (y + 0.5) / 4., 1.];
+            assert!(pixel.iter().zip(want).all(|(a,b)| (a-b).abs() < 1e-4), "texel {i}: {pixel:?}");
         }
     }
 }

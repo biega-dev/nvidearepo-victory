@@ -721,8 +721,12 @@ fn heap_spread() -> bool {
 
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+struct HeapRanges<T> {
+    values: Vec<Option<(T, u64, u64)>>,
+    live: Vec<u64>,
+    count: usize,
+    indexed: bool,
+}
 
 /// Descriptor-derived references belong to the heap that produced them.
 pub(crate) struct BufferSweep {
@@ -734,30 +738,82 @@ pub(crate) struct BufferSweep {
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges::new(crate::asked_for!("VICTORY_HEAP_RANGE_BITS")), unwatched: Default::default() }
     }
 }
 
 impl<T> HeapRanges<T> {
+    fn new(indexed: bool) -> Self {
+        Self { values: Vec::new(), live: Vec::new(), count: 0, indexed }
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+        self.live.clear();
+        self.count = 0;
+    }
+
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
         let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
+        if range.is_none() && slot >= self.values.len() {
             return;
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
+        if slot >= self.values.len() {
+            self.values.resize_with(slot + 1, || None);
+            if self.indexed { self.live.resize(slot / 64 + 1, 0); }
         }
-        self.0[slot] = range;
+        if self.indexed {
+            let mask = 1 << (slot % 64);
+            let word = &mut self.live[slot / 64];
+            if range.is_some() && *word & mask == 0 {
+                *word |= mask;
+                self.count += 1;
+            } else if range.is_none() && *word & mask != 0 {
+                *word &= !mask;
+                self.count -= 1;
+            }
+        }
+        self.values[slot] = range;
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+        if !self.indexed {
+            self.values.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+            return;
+        }
+        // The 16-way rotating sweep visits the same four bits in every
+        // word. Empty slots need neither a cache-line write nor a drop.
+        assert_eq!(parts, HEAP_ROUND as u32);
+        let mask = (u64::MAX / ((1u64 << HEAP_ROUND) - 1)) << part;
+        for (i, word) in self.live.iter_mut().enumerate() {
+            let mut gone = *word & mask;
+            if gone == 0 { continue; }
+            *word &= !gone;
+            self.count -= gone.count_ones() as usize;
+            while gone != 0 {
+                self.values[64 * i + gone.trailing_zeros() as usize] = None;
+                gone &= gone - 1;
+            }
+        }
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+        // Preserve the slot order used to build bounded refresh ranges.
+        // Dense heaps benefit from a linear walk through the range array.
+        let sparse = self.indexed && self.count < self.values.len() / 4;
+        let linear = if sparse { &[][..] } else { self.values.as_slice() };
+        let bits = if sparse { self.live.as_slice() } else { &[][..] };
+        linear.iter().flatten().chain(bits.iter().enumerate().flat_map(move |(i, &word)| {
+            let mut left = word;
+            std::iter::from_fn(move || {
+                if left == 0 { return None; }
+                let slot = 64 * i + left.trailing_zeros() as usize;
+                left &= left - 1;
+                self.values[slot].as_ref()
+            })
+        }))
     }
 }
 
@@ -770,7 +826,7 @@ mod heap_range_tests {
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::new(true);
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -781,7 +837,7 @@ mod heap_range_tests {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.values[slot as usize].is_none(), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
@@ -789,6 +845,54 @@ mod heap_range_tests {
         assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
         ranges.set(3, None);
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
+    }
+
+    #[test]
+    fn indexed_refresh_slots_match_the_linear_sweep_after_edits_and_clears() {
+        let mut indexed = HeapRanges::new(true);
+        let mut linear = HeapRanges::new(false);
+        let mut seed = 719u32;
+        for frame in 0..66u64 {
+            for j in 0..850u32 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let slot = if frame > 32 { seed % 4000 } else { (seed % 12000) * 17 };
+                let entry = (j % 5 != 0).then_some((slot, frame, u64::from(j)));
+                indexed.set(slot, entry);
+                linear.set(slot, entry);
+            }
+            let part = (frame % HEAP_ROUND) as u32;
+            indexed.forget_part(part, HEAP_ROUND as u32);
+            linear.forget_part(part, HEAP_ROUND as u32);
+            assert!(indexed.ranges().eq(linear.ranges()));
+            if frame == 32 { indexed.clear(); linear.clear(); }
+        }
+    }
+
+    #[test]
+    #[ignore = "local CPU timing"]
+    fn sparse_heap_sweep_cost() {
+        use std::hint::black_box;
+        for stride in [1, 8, 64] {
+            for indexed in [false, true] {
+                let mut h = HeapRanges::new(indexed);
+                let mut samples = Vec::new();
+                let live = 131_072u32 / stride;
+                for i in 0..live { h.set(i * stride, Some((i, 1, 2))); }
+                for pass in 0..97 {
+                    let part = pass % HEAP_ROUND as u32;
+                    let start = std::time::Instant::now();
+                    h.forget_part(part, HEAP_ROUND as u32);
+                    for slot in (part..131_072).step_by(HEAP_ROUND as usize) {
+                        if slot % stride == 0 { h.set(slot, Some((slot / stride, 1, 2))); }
+                    }
+                    let sum = h.ranges().map(|&(slot, a, b)| u64::from(slot) + a + b).sum::<u64>();
+                    assert_eq!(black_box(sum), u64::from(live) * u64::from(live + 5) / 2);
+                    if pass > 0 { samples.push(start.elapsed().as_micros()); }
+                }
+                samples.sort_unstable();
+                println!("stride {stride}, indexed {indexed}: median {} us, p95 {} us", samples[47], samples[91]);
+            }
+        }
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -800,7 +904,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::new(true));
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -1182,7 +1286,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
@@ -1222,6 +1326,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        if crate::host::refresh_ranges::on() && view_kind(&view) == Some(ResourceType::Uav) {
+            shadow.saw_unordered_view();
+        }
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -1266,11 +1373,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+    let sparse = crate::host::refresh_ranges::on();
+    let mut groups = crate::host::refresh_ranges::Groups::default();
     let mut views = 0u32;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+        if sparse { groups.observe(key, (span.1 as usize, span.2 as usize), (*from as usize, *to as usize)); }
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
     }
@@ -1299,7 +1409,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             next_unwatched.insert(id, (frame, *from, *to));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        let parts = if sparse && every == 1 {
+            groups.take(std::sync::Arc::as_ptr(shadow) as usize).filter(|_| shadow.read_only_refresh())
+        } else { None };
+        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from)), parts));
     }
     *unwatched = next_unwatched;
     drop(kept);
@@ -1329,8 +1442,35 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
+        if crate::asked_for!("VICTORY_DRAW_STORAGE") {
+            self.reset_storage();
+        } else {
+            *self = State::default();
+        }
         self.pipeline = pipeline as usize;
+    }
+
+    /// Keep the recording thread's CPU-side storage between list resets.
+    /// Only empty collections cross the reset. Drop handles all live dynamic
+    /// slots before a new recording can use them. No title or card bytes move.
+    fn reset_storage(&mut self) {
+        let mut next = State::default();
+        macro_rules! keep_empty {
+            ($($field:ident),+ $(,)?) => {$(
+                self.$field.clear();
+                std::mem::swap(&mut next.$field, &mut self.$field);
+            )+};
+        }
+        keep_empty!(graphics, compute, targets, target_handles, viewports, scissors,
+                    ambient_tables, fresh_tables, root_srv_slots, root_uav_slots);
+        #[cfg(feature = "diagnostics")]
+        keep_empty!(user);
+        // An unsubmitted recording still owns its slots. The old State's
+        // destructor releases them. Submitted lists have already drained them.
+        if self.dynamic.is_empty() {
+            std::mem::swap(&mut next.dynamic, &mut self.dynamic);
+        }
+        *self = next;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -1513,7 +1653,18 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+        let mut inline = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+        let overflow;
+        let descriptors = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref()));
+        let rtvs: &[_] = if crate::asked_for!("VICTORY_DRAW_STORAGE") && views.len() <= inline.len() {
+            for (handle, descriptor) in inline.iter_mut().zip(descriptors) {
+                *handle = descriptor;
+            }
+            &inline[..views.len()]
+        } else {
+            overflow = descriptors.collect::<Vec<_>>();
+            &overflow
+        };
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -2476,8 +2627,8 @@ impl State {
                     .unwrap_or_default()
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
+            for refresh in heap_buffer_pass(heap, host, frame) {
+                list.defer_heap_refresh(refresh);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4667,6 +4818,7 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let mut listed_table = if list_views { host.listed_table() } else { None };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -4675,7 +4827,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, listed_table.as_mut())
                 {
                     let kind = group
                         .entry(k)
@@ -6236,6 +6388,25 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn recording_storage_starts_the_next_list_with_clean_bindings() {
+        let mut state = super::State::default();
+        state.set_constants(false, 3, &[123, 456], 0);
+        state.set_constants(true, 5, &[789], 0);
+        state.targets.push(7);
+        state.target_handles.push(85);
+        state.host_roots = [4, 8];
+        state.sampler_seen = 9;
+        state.recording = 4711;
+        state.tables_gone = true;
+        let caps = (state.graphics.capacity(), state.compute.capacity(), state.target_handles.capacity());
+        state.reset_storage();
+        assert_eq!(caps, (state.graphics.capacity(), state.compute.capacity(), state.target_handles.capacity()));
+        assert!(state.graphics.is_empty() && state.compute.is_empty() && state.targets.is_empty() && state.target_handles.is_empty());
+        assert_eq!((state.sampler_seen, state.recording, state.tables_gone, state.host_roots), (0, 0, false, [0; 2]));
+        assert_eq!(state.rebinds(), [0; 2]);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

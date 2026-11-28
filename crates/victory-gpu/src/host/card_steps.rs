@@ -476,7 +476,7 @@ pub(super) fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Do
                     asked: touches(written, at, at.saturating_add(len)),
                 },
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
+                Step::Refresh(shadow, at, len, _) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
                     from: *at,
                     to: *at + *len,
@@ -525,8 +525,17 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     if stage() == 0 || !relay_exact() || !placed_order() || runs.len() < 2 {
         return None;
     }
-    // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
+    // These recordings are closed and cannot be reset until the submission
+    // retires. A list without a placed copy cannot require this split.
+    // VICTORY_PLACED_SCAN=1 uses the bit already set by place_copy and
+    // cleared by reset, avoiding a lock and a walk over each list's steps.
+    static INDEXED: OnceLock<bool> = OnceLock::new();
+    let indexed = *INDEXED.get_or_init(|| std::env::var_os("VICTORY_PLACED_SCAN").is_some_and(|v| v == "1"));
+    let first = if indexed {
+        runs.iter().position(|l| l.has_placed.load(Ordering::Relaxed))
+    } else {
+        runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))
+    }?;
     if first + 1 == runs.len() {
         return None;
     }
@@ -590,6 +599,57 @@ enum To {
     Slot(usize, u32),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
+}
+
+static SLOT_BATCHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// VICTORY_CONSTANT_FANOUT=1: several fills can already share one aligned
+/// place in our card buffer. Share its descriptor as well. Repeated writes
+/// to a slot keep the original order, including writes at different levels.
+fn fill_slots(ops: &[Op], parts: usize, buffer: &ID3D12Resource, gpu: u64) {
+    if crate::asked_for!("VICTORY_CONSTANT_FANOUT") && ops.len() >= 32 {
+        let started = std::time::Instant::now();
+        let mut by_part: [Vec<(usize, u64, u32, u32)>; 8] = Default::default();
+        let mut seen = std::collections::HashSet::<_, std::hash::BuildHasherDefault<AddressHash>>::default();
+        let mut unique = true;
+        for op in ops {
+            if let To::Slot(heap, index) = op.to {
+                if !seen.insert((heap, index)) { unique = false; break; }
+                by_part[index as usize / 4 % parts].push((heap, op.at, op.len as u32, index));
+            }
+        }
+        if unique {
+            for records in &mut by_part[..parts] { records.sort_unstable(); }
+            crate::land::each_under(parts, &|part| {
+                let mut indices = Vec::new();
+                let mut distinct = 0;
+                for slots in by_part[part].chunk_by(|a, b| a.0 == b.0) {
+                    crate::descriptor::with_constant_heap(slots[0].0, |heap| {
+                        for view in slots.chunk_by(|a, b| a.1 == b.1 && a.2 == b.2) {
+                            indices.clear();
+                            indices.extend(view.iter().map(|v| v.3));
+                            heap.constants_at(&indices, buffer, gpu + view[0].1, view[0].2);
+                            distinct += 1;
+                        }
+                    });
+                }
+                SLOT_BATCHES[0].fetch_add(by_part[part].len() as u64, Ordering::Relaxed);
+                SLOT_BATCHES[1].fetch_add(distinct, Ordering::Relaxed);
+            });
+            SLOT_BATCHES[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return;
+        }
+        SLOT_BATCHES[3].fetch_add(1, Ordering::Relaxed);
+    }
+    crate::land::each_under(parts, &|part| {
+        for op in ops {
+            if let To::Slot(heap, index) = &op.to
+                && *index as usize / 4 % parts == part
+            {
+                crate::descriptor::constant_slot(*heap, *index, buffer, gpu + op.at, op.len as u32);
+            }
+        }
+    });
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -935,16 +995,7 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                }
-            }
-        });
+        fill_slots(&ops, parts, &own.between, gpu);
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1001,6 +1052,10 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if crate::asked_for!("VICTORY_CONSTANT_FANOUT") {
+        let [slots, views, us, collisions] = SLOT_BATCHES.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!("constant views per frame: {slots:.0} slots, {views:.0} distinct views per worker, {:.2} ms; {collisions:.1} lists kept in slot order", us / 1000.0);
+    }
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
          copies, {:.1} KB; {:.2} submissions refused and waited",

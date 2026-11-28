@@ -47,6 +47,16 @@ const PARTS: usize = PAGE / KERNEL_PAGE;
 /// All of them.
 const WHOLE: u16 = u16::MAX;
 
+mod write_parts;
+
+struct PageParts {
+    written: [u64; PARTS],
+    // A narrowed explicit note that required a published guard. If another
+    // thread opens that guard or the block is remapped before consumption,
+    // an older copy must take the original, conservative whole page.
+    guarded_after: u64,
+}
+
 /// Whether the parts of a page that the kernel names are kept, and a refresh
 /// copies those (`VICTORY_PAGE_PARTS=0`: the 64 KiB page, as before).
 ///
@@ -71,8 +81,8 @@ impl Journal {
             self.parts.remove(&page);
             return before;
         }
-        let all = self.parts.entry(page).or_insert([before; PARTS]);
-        for (k, at) in all.iter_mut().enumerate() {
+        let all = self.parts.entry(page).or_insert(PageParts { written: [before; PARTS], guarded_after: 0 });
+        for (k, at) in all.written.iter_mut().enumerate() {
             if parts >> k & 1 != 0 {
                 *at = now;
             }
@@ -80,10 +90,18 @@ impl Journal {
         before
     }
 
+    fn note_explicit(&mut self, page: usize, bits: u16, now: u64, guarded: bool) {
+        self.note(page, bits, now);
+        if guarded && bits != WHOLE && let Some(parts) = self.parts.get_mut(&page) {
+            parts.guarded_after = now;
+        }
+    }
+
     /// The parts of `page` written by an asking after `taken`.
     fn parts_since(&self, page: usize, taken: u64) -> u16 {
         match self.parts.get(&page) {
-            Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
+            Some(all) if all.guarded_after > taken && !block_published(page) => WHOLE,
+            Some(all) => all.written.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
             None => WHOLE,
         }
     }
@@ -309,7 +327,7 @@ struct Journal {
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
-    parts: std::collections::HashMap<usize, [u64; PARTS], std::hash::BuildHasherDefault<PageHash>>,
+    parts: std::collections::HashMap<usize, PageParts, std::hash::BuildHasherDefault<PageHash>>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
@@ -846,6 +864,7 @@ static ASK_ONCE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Logs what [`ask_once`] took over `frames` frames and starts counting
 /// again; says nothing if it was not called.
 pub(crate) fn ask_line(frames: f64) {
+    write_parts::line(frames);
     let calls = ASK_ONCE[0].swap(0, Ordering::Relaxed);
     let total = ASK_ONCE[1].swap(0, Ordering::Relaxed);
     let kernel_calls = ASK_ONCE[2].swap(0, Ordering::Relaxed);
@@ -980,6 +999,16 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    wrote_range(at, len, false);
+}
+
+/// A write made by the layer to its private, mutex-protected directory or
+/// arena on the CPU. Such an address has no guest writers or physical aliases.
+pub(crate) fn wrote_owned(at: usize, len: usize) {
+    wrote_range(at, len, true);
+}
+
+fn wrote_range(at: usize, len: usize, owned: bool) {
     let mut j = journal_mut();
     if !j.kept || len == 0 {
         return;
@@ -989,14 +1018,32 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked = now;
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.note(page, WHOLE, now);
+    let end = at.saturating_add(len);
+    let parts = write_parts::enabled();
+    let mapping = (parts && !owned).then(title_memory_reading_now).flatten();
+    let mut spared = 0;
+    for page in at / PAGE..end.div_ceil(PAGE) {
+        let bits = if parts && (owned || (mapping.is_some() && block_published(page))) {
+            write_parts::mask(at, end, page)
+        } else { WHOLE };
+        spared += u64::from(bits.count_zeros());
+        j.note_explicit(page, bits, now, !owned);
     }
-    for (_, others) in elsewhere(at, len) {
+    write_parts::count(usize::from(!owned), spared);
+    if owned && parts { return; }
+    let mut alias_spared = 0;
+    for (source, others) in elsewhere(at, len) {
+        let page = source / PAGE;
+        let bits = if mapping.is_some() && source % PAGE == 0 && block_published(page) {
+            write_parts::mask(at, end, page)
+        } else { WHOLE };
         for other in others {
-            j.note(other / PAGE, WHOLE, now);
+            let mask = if bits != WHOLE && other % PAGE == 0 && block_published(other / PAGE) { bits } else { WHOLE };
+            alias_spared += u64::from(mask.count_zeros());
+            j.note_explicit(other / PAGE, mask, now, true);
         }
     }
+    write_parts::count(2, alias_spared);
 }
 
 /// The pages a write of ours at `[at, at + len)` leaves other than any host
@@ -1070,6 +1117,13 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_since(start, end, guarded, 0)
+}
+
+/// The same asking, including materialization and all aliases. Only its
+/// returned CPU metadata is filtered; the full Windows answer is still
+/// journaled for every other copy before the write watch is reset again.
+pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, Vec<(usize, u64)>)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1077,7 +1131,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| j.written.records(first, last);
+    let of = |j: &Journal| {
+        if since == 0 { j.written.records(first, last) } else { j.written.records_after(first, last, since) }
+    };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.ahead.covers(first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -1155,14 +1211,32 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, remember: Option<memo::CopyKey>) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
     #[cfg(feature = "diagnostics")]
     if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        crate::faultbook::note(crate::faultbook::What::Known, start / PAGE, end.div_ceil(PAGE), 1);
     }
-    let j = journal();
+    unchanged_in(&journal(), known, start, end, base, copied, ranged, remember)
+}
+
+/// A short read of CPU metadata for several adjacent refresh requests. No
+/// title, upload or card bytes move. A caller holding this guard must only
+/// try a shadow's locks and release the guard before updating any shadow.
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+pub(crate) fn read_journal() -> JournalRead {
+    JournalRead(journal())
+}
+
+impl JournalRead {
+    pub(crate) fn unchanged(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+        unchanged_in(&self.0, published(start, end), start, end, base, copied, ranged, None)
+    }
+}
+
+fn unchanged_in(j: &Journal, known: bool, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, remember: Option<memo::CopyKey>) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     if !known && !j.ahead.covers(first, last) {
         return false;
     }
@@ -2320,7 +2394,13 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     let noted;
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
+    let epoch = changes();
     let elsewhere: Vec<(usize, Vec<usize>)> = spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect();
+    // Preserve the existing whole-page notes when a remap started while
+    // aliases were resolved, or the mapping cannot be held immediately.
+    let mapping = (write_parts::enabled() && !elsewhere.is_empty() && epoch % 2 == 0)
+        .then(title_memory_reading_now).flatten().filter(|_| changes() == epoch);
+    let mut alias_parts = Vec::new();
     {
         let frame = crate::frame::current();
         for &page in pages {
@@ -2328,9 +2408,12 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         }
         for (block, others) in &elsewhere {
             let first = block / KERNEL_PAGE;
+            let mut bits = 0u16;
             for &page in pages.iter().filter(|&&page| (first..first + BLOCK / KERNEL_PAGE).contains(&page)) {
                 others.iter().for_each(|other| LANDED.note(page - first + other / KERNEL_PAGE, frame));
+                bits |= 1 << (page - first);
             }
+            if mapping.is_some() { alias_parts.push(bits); }
         }
     }
     {
@@ -2348,12 +2431,18 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         for (block, parts) in blocks {
             before.push((block, j.note(block, parts, now)));
         }
-        for (_, others) in &elsewhere {
+        let mut spared = 0;
+        for (i, (source, others)) in elsewhere.iter().enumerate() {
+            let bits = alias_parts.get(i).copied().filter(|bits| *bits != 0 && source % PAGE == 0 && block_published(source / PAGE)).unwrap_or(WHOLE);
             for other in others {
-                j.note(other / PAGE, WHOLE, now);
+                let mask = if bits != WHOLE && other % PAGE == 0 && block_published(other / PAGE) { bits } else { WHOLE };
+                spared += u64::from(mask.count_zeros());
+                j.note_explicit(other / PAGE, mask, now, true);
             }
         }
+        write_parts::count(2, spared);
     }
+    drop(mapping);
     for &(at, len) in spans {
         // A placed texture there changes with no descriptor written.
         crate::descriptor::host::remapped(at, len);
@@ -5273,6 +5362,100 @@ mod tests {
         assert!(told.iter().any(|w| w.0 == two / PAGE && w.1 > before), "{told:?} after {before}");
         assert!(landed_lately(two + 3 * 4096, 16, 1) && !landed_lately(two + 4 * 4096, 16, 1));
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    #[test]
+    fn explicit_write_to_a_private_buffer_crossing_two_pages_keeps_the_4k_edges() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RESERVE, MEM_COMMIT, MEM_RELEASE};
+        const WRITE_WATCH: u32 = 0x20_0000;
+        let size = 2 * PAGE;
+        // SAFETY: private committed memory; touching it first brings all pages into the write watch.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE | WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        // SAFETY: the entire allocation is writable.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0, size) };
+        let mut side = vec![0xa5; size];
+        let copy = crate::shadow::Shadow::unbacked(at as u64, side.as_mut_ptr(), size as u64, false);
+        assert_eq!(copy.update(at, size), size);
+        ask_once(&[(at, at+PAGE), (at+PAGE, at+size)]);
+        // SAFETY: a known 8-byte write spanning two private pages.
+        unsafe { ((at+PAGE-4) as *mut u64).write_unaligned(0x88776655_44332211) };
+        wrote_owned(at+PAGE-4, 8);
+        let bytes = copy.update(at, size);
+        ask_once_end();
+        assert_eq!(bytes, if write_parts::enabled() { 2*KERNEL_PAGE } else { size });
+        assert_eq!(&side[PAGE-4..PAGE+4], &0x88776655_44332211u64.to_le_bytes());
+        drop(copy);
+        // SAFETY: neither the copy nor any other accessor uses the reservation now.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn explicit_write_through_offset_alias_preserves_neighbor_writes_and_remaps() {
+        use windows_sys::Win32::System::Memory::{MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+            MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2, VirtualAlloc2, VirtualFree};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let (section, one, two) = two_views(2*PAGE);
+        // SAFETY: reserve one placeholder solely for switching its physical backing at a fixed VA.
+        let spot = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+        assert!(!spot.is_null());
+        let map = |offset| {
+            // SAFETY: the section spans both choices of aligned offset, the placeholder is empty.
+            let view = unsafe { MapViewOfFile3(section as *mut _, GetCurrentProcess(), spot, offset, PAGE, MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE, std::ptr::null_mut(), 0) };
+            assert_eq!(view.Value, spot);
+            view
+        };
+        let view = map(PAGE as u64);
+        let shifted = spot as usize;
+        crate::inplace::title_memory_view(shifted, PAGE, section, PAGE as u64);
+        let mut mirror = vec![0xa5;PAGE];
+        let copy = crate::shadow::Shadow::unbacked(shifted as u64, mirror.as_mut_ptr(), PAGE as u64, false);
+        assert_eq!(copy.update(shifted,PAGE), PAGE);
+        let source = one + PAGE;
+        let alias = two + PAGE;
+        for p in [source, alias, shifted, source, alias, shifted] { writes(p,p+PAGE,true).expect("mapped view"); }
+        assert!(block_published(source/PAGE) && block_published(shifted/PAGE));
+        let stamp = next_asking();
+        let address = source + 5*KERNEL_PAGE + 3;
+        landed_beside(&[address/KERNEL_PAGE], &[(address, 9)]);
+        let expected = if write_parts::enabled() { 1 << 5 } else { WHOLE };
+        assert_eq!(parts_written(&[(alias/PAGE,stamp),(shifted/PAGE,stamp)]), [expected,expected]);
+        // A CPU store in a *different* 4 KiB part opens the alias guards.
+        // SAFETY: the real memory is writable through the guard handler.
+        std::thread::scope(|threads| { threads.spawn(move || unsafe {
+            ((shifted + 12*KERNEL_PAGE) as *mut u8).write_volatile(0x47);
+        }); });
+        assert_eq!(parts_written(&[(shifted/PAGE,stamp)]), [WHOLE]);
+        // SAFETY: the views name the same live physical byte.
+        assert_eq!(unsafe { ((source+12*KERNEL_PAGE) as *const u8).read_volatile() }, 0x47);
+        for p in [source,alias,shifted,source,alias,shifted] { writes(p,p+PAGE,true).expect("mapped view"); }
+        assert!(block_published(shifted/PAGE));
+        assert_ne!(parts_written(&[(shifted/PAGE,stamp)])[0] & (1 << 12), 0, "rearming recorded the neighbor before publishing the guard");
+        copy.update(shifted,PAGE);
+        assert_eq!(mirror[12*KERNEL_PAGE], 0x47);
+        let stamp = next_asking();
+        landed_beside(&[address/KERNEL_PAGE], &[(address,9)]);
+        // SAFETY: the first physical section page is a separate valid title page.
+        unsafe { ((one+12*KERNEL_PAGE) as *mut u8).write_volatile(0x73) };
+        let remap = title_memory_remapping();
+        title_memory_unmapping(shifted,PAGE);
+        // SAFETY: the mapped page is replaced in its reserved placeholder.
+        assert_ne!(unsafe { UnmapViewOfFile2(GetCurrentProcess(),view,MEM_PRESERVE_PLACEHOLDER) }, 0);
+        assert_eq!(parts_written(&[(shifted/PAGE,stamp)]), [WHOLE]);
+        let new_view = map(0);
+        title_memory_remapped(shifted,PAGE);
+        crate::inplace::title_memory_view(shifted,PAGE,section,0);
+        drop(remap);
+        writes(shifted,shifted+PAGE,true).expect("new physical backing");
+        copy.update(shifted,PAGE);
+        assert_eq!(mirror[12*KERNEL_PAGE], 0x73, "same VA, different physical section page");
+        drop(copy);
+        title_memory_unmapping(shifted,PAGE);
+        // SAFETY: remove the replacement view and its private placeholder before closing the section.
+        unsafe { UnmapViewOfFile2(GetCurrentProcess(),new_view,MEM_PRESERVE_PLACEHOLDER); VirtualFree(spot,0,MEM_RELEASE); }
+        drop_views(section, &[one,two], 2*PAGE);
     }
 
     /// A view is cut in two by the runtime: until that is done, its pages

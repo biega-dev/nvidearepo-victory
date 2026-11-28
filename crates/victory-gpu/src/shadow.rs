@@ -28,12 +28,12 @@ use crate::watch::PAGE;
 /// submission workers consult both under one lock before moving any bytes.
 struct Copied {
     pages: Vec<u64>,
-    ranges: [(usize, usize, u64); 2],
+    ranges: receipts::Receipts,
 }
 
 impl Copied {
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        self.ranges.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        self.ranges.covering(from, to)
     }
 }
 
@@ -57,6 +57,7 @@ pub(crate) struct Shadow {
     /// after which it was last copied (0: never).
     /// Also holds the last and the longest partial range copied whole.
     copied: Mutex<Copied>,
+    sparse_receipts: std::sync::Once,
     /// Changes before pending ranges or per-copy freshness notes are edited
     /// under their locks. A worker's earlier positive answer then expires.
     refresh_revision: AtomicU64,
@@ -109,6 +110,9 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// An unordered heap view may write this copy even without a declared
+    /// shader write. Its refreshes keep their original enclosing ranges.
+    unordered_view: std::sync::atomic::AtomicBool,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// 0 not known yet, 1 no, 2 yes.
     wc: AtomicU8,
@@ -1017,6 +1021,13 @@ pub(crate) struct CardSpan {
     pub(crate) skew: u32,
 }
 
+impl CardSpan {
+    /// First offset in the copy beyond the pieces the hash pass covers.
+    pub(crate) fn end_of_pieces(self) -> usize {
+        (self.first as usize + self.pieces as usize) * PIECE - self.skew as usize
+    }
+}
+
 /// [`CardSpan`] for offsets `[from, to)` (`from < to`) of a copy of title
 /// memory from `start` on.
 fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
@@ -1689,6 +1700,8 @@ pub(crate) fn wide_back() -> bool {
 type Job = Box<dyn FnOnce() + Send>;
 
 mod indexed;
+mod recent;
+mod receipts;
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
@@ -2620,6 +2633,51 @@ pub(crate) fn refresh_split() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_REFRESH_SPLIT").is_ok_and(|v| v == "1"))
 }
 
+/// VICTORY_REFRESH_BATCH=1 shares a journal read across the submitter's
+/// serial checks of independent host buffer copies. Let workers take heavy
+/// refreshes individually so one worker cannot inherit sixteen dirty ones.
+/// Keep per-call timers, the
+/// per-thread answer cache and fault recording on their original paths.
+fn batch_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_BATCH"))
+}
+
+pub(crate) fn batch_refreshes() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::faultbook::on() { return false; }
+    batch_requested() && !refresh_split() && !crate::watch::memo::enabled()
+}
+
+pub(crate) const REFRESH_GROUP: usize = u16::BITS as usize;
+pub(crate) type RefreshSpan = (Arc<Shadow>, usize, usize);
+
+/// Bits for current copies within one group. The shader will read
+/// the same upload or card copy. A dirty span goes through its normal update
+/// after this returns, with no journal or shadow lock carried into it.
+pub(crate) fn clean_mask(spans: &[RefreshSpan]) -> u16 {
+    assert!(spans.len() <= REFRESH_GROUP);
+    let mut clean = 0;
+    let mut retry = 0u16;
+    {
+        let journal = crate::watch::read_journal();
+        for (i, (copy, from, to)) in spans.iter().enumerate() {
+            match copy.try_unchanged(&journal, *from, to - from) {
+                Some(true) => clean |= 1 << i,
+                Some(false) => {}
+                None => retry |= 1 << i,
+            }
+        }
+    }
+    while retry != 0 {
+        let i = retry.trailing_zeros() as usize;
+        retry &= retry - 1;
+        let (copy, from, to) = &spans[i];
+        if copy.nothing_new_untimed(*from, to - from) { clean |= 1 << i; }
+    }
+    clean
+}
+
 /// Since the last line: [0] calls of `Shadow::nothing_new`, [1] nanoseconds in
 /// them (all threads together), [2] bytes copied of pages never taken before,
 /// [3] bytes copied of pages taken before and written since, [4] runs taken,
@@ -2677,6 +2735,15 @@ fn sample_rewrites(data: *const u8, start: usize, from: usize, to: usize) {
 /// Logs and clears [`REFRESH_SPLIT`], per frame; nothing if the switch is off
 /// or nothing was counted.
 pub(crate) fn refresh_split_line(frames: f64) {
+    if recent::enabled() {
+        let [calls, pages, visited, us] = recent::counts();
+        if calls != 0 {
+            tracing::info!(
+                "buffer refreshes with a covering copy receipt, per frame: {:.1} calls, {:.0} pages covered, {:.0} recently written pages visited, {:.2} ms in those refreshes summed across threads",
+                calls as f64 / frames, pages as f64 / frames, visited as f64 / frames, us as f64 / (1000.0 * frames)
+            );
+        }
+    }
     if !refresh_split() {
         return;
     }
@@ -3618,6 +3685,90 @@ mod stale_tests {
     use super::*;
 
     #[test]
+    fn grouped_refresh_defers_a_busy_copy_before_waiting_for_it() {
+        let title = [0u8; 32];
+        let mut side = [0u8; 32];
+        let from = title.as_ptr() as usize;
+        let copy = Shadow::unbacked(from as u64, side.as_mut_ptr(), 32, false);
+        copy.watched.store(GUARDED, Ordering::Relaxed);
+        let (ready, held) = std::sync::mpsc::channel();
+        let (release, done) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let writing = copy.clone();
+            threads.spawn(move || {
+                let _pages = writing.copied.lock().unwrap();
+                ready.send(()).unwrap();
+                let _ = done.recv_timeout(std::time::Duration::from_secs(5));
+            });
+            held.recv().unwrap();
+            let journal = crate::watch::read_journal();
+            assert_eq!(copy.try_unchanged(&journal, from, 32), None);
+            drop(journal);
+            release.send(()).unwrap();
+        });
+        let spans = [(copy.clone(), from, from + 32)];
+        assert_eq!(clean_mask(&spans), u16::from(copy.nothing_new_untimed(from, 32)));
+    }
+
+    #[test]
+    fn recent_page_refreshes_follow_windows_writes_inside_each_copies_own_range() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let len = 19 * PAGE;
+        // SAFETY: a fresh read/write reservation with hardware write tracking for this test alone.
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let start = at + 117;
+        let end = at + len - 31;
+        let mut full = vec![0x25; len];
+        let mut partial = vec![0x36; len];
+        let a = Shadow::unbacked(at as u64, full.as_mut_ptr(), len as u64, false);
+        let b = Shadow::unbacked(at as u64, partial.as_mut_ptr(), len as u64, false);
+        assert_eq!(a.copy_from_recent_writes(start, end), None);
+        a.update_free(start, end);
+        b.update_free(start + PAGE, end);
+        for round in 1..=3u8 {
+            std::thread::scope(|threads| {
+                threads.spawn(move || {
+                    for n in [start, at + 2 * PAGE + 888, at + 17 * PAGE + 91, end - 1] {
+                        // SAFETY: each byte is in the test reservation; the refresh starts after this writer joins.
+                        unsafe { (n as *mut u8).write_volatile(round); }
+                    }
+                });
+            });
+            assert!(a.copy_from_recent_writes(start, end).is_some());
+            assert!(b.copy_from_recent_writes(start + PAGE, end).is_some());
+            assert!(b.copy_from_recent_writes(start, end).is_none());
+            // SAFETY: the joined writer left the reservation live and readable.
+            let memory = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+            assert_eq!(&full[start - at..end - at], &memory[start - at..end - at]);
+            assert_eq!(&partial[start - at + PAGE..end - at], &memory[start - at + PAGE..end - at]);
+            assert_eq!((full[start - at - 1], full[end - at]), (0x25, 0x25));
+            assert_eq!((partial[start - at], partial[end - at]), (0x36, 0x36));
+        }
+        let busy = at + 9 * PAGE + 7;
+        a.pending.lock().unwrap().push((busy, busy + 24));
+        a.pending_any.store(true, Ordering::Release);
+        // SAFETY: distinct bytes in the live test allocation. The pending range
+        // represents ownership of the host copy, not a thread writing this allocation.
+        unsafe {
+            (busy as *mut u8).write(99);
+            ((at + PAGE) as *mut u8).write(17);
+            ((at + 16 * PAGE) as *mut u8).write(41);
+        }
+        a.update(start, end - start);
+        assert_eq!((full[PAGE], full[16 * PAGE], full[busy - at]), (17, 41, 0));
+        a.pending.lock().unwrap().clear();
+        a.pending_any.store(false, Ordering::Release);
+        a.update(start, end - start);
+        assert_eq!(full[busy - at], 99);
+        // SAFETY: releases the reservation created above once the scoped writers and reads have finished.
+        unsafe { VirtualFree(at as _, 0, MEM_RELEASE); }
+    }
+
+    #[test]
     fn pages_never_taken_are_stale_written_or_not() {
         let base = 0x100;
         let copied = [5, 0, 5, 5];
@@ -3868,6 +4019,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranges: Default::default() }),
+            sparse_receipts: std::sync::Once::new(),
             refresh_revision: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -3887,6 +4039,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            unordered_view: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
@@ -3988,7 +4141,7 @@ impl Shadow {
         if pending.contains(&range) {
             return;
         }
-        if pending.is_empty() && crate::watch::memo::enabled() {
+        if pending.is_empty() && (crate::watch::memo::enabled() || batch_requested()) {
             self.pending_any.store(true, Ordering::Release);
         }
         self.forget_refresh();
@@ -4311,7 +4464,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
-        if pending.is_empty() && crate::watch::memo::enabled() {
+        if pending.is_empty() && (crate::watch::memo::enabled() || batch_requested()) {
             self.pending_any.store(false, Ordering::Release);
         }
         if !pending.is_empty() || self.card.is_some() {
@@ -4770,21 +4923,56 @@ impl Shadow {
         same
     }
 
+    /// Try just the CPU metadata while the submitter holds the journal. A producer
+    /// can hold `copied` while asking the journal about partial writes. A busy
+    /// lock, pending GPU work, or a long walk is retried after the group.
+    fn try_unchanged(&self, journal: &crate::watch::JournalRead, address: usize, len: usize) -> Option<bool> {
+        if self.place.is_some() { return Some(true); }
+        let start = self.start as usize;
+        let from = address.max(start);
+        let to = address.saturating_add(len).min((self.start + self.len) as usize);
+        if from >= to { return Some(true); }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) { return Some(false); }
+        if self.pending_any.load(Ordering::Acquire) || to.div_ceil(PAGE) - from / PAGE > 16 { return None; }
+        let copied = self.copied.try_lock().ok()?;
+        let taken = copied.ranged(from, to);
+        let same = journal.unchanged(from, to, start / PAGE, &copied.pages, taken);
+        #[cfg(feature = "diagnostics")]
+        if same {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from) as u64);
+        }
+        Some(same)
+    }
+
     fn forget_refresh(&self) {
         if crate::watch::memo::enabled() {
             self.refresh_revision.fetch_add(1, Ordering::Release);
         }
     }
 
+    /// The submitting worker reached a split range of a read-only host copy.
+    /// Enable extra partial-page proofs without changing its data or stamps.
+    pub(crate) fn remember_islands(&self) {
+        self.sparse_receipts.call_once(|| {
+            self.copied.lock().unwrap_or_else(|e| e.into_inner()).ranges.enable_islands();
+        });
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
-                // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+            let copied = if recent::enabled() && to.div_ceil(PAGE) - from / PAGE >= 8 && crate::watch::light() {
+                self.copy_from_recent_writes(from, to)
+            } else { None };
+            let copied = copied.or_else(|| {
+                let (now, written) = crate::watch::writes(from, to, true)?;
+                self.note_watched(from, to);
+                Some(self.copy_stale(from, to, now, &written))
+            });
+            if let Some(copied) = copied {
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4918,6 +5106,42 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
+        self.finish_watched_copy(&mut copied, from, to, now, runs, again_at)
+    }
+
+    fn note_watched(&self, from: usize, to: usize) {
+        // A range whose blocks rest after a write has no guard now.
+        let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+        self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+    }
+
+    /// A whole-range receipt makes pages without a later write current,
+    /// including both partial ends. Keep the ordinary first-copy path if
+    /// the receipt is missing or was evicted during the Windows asking.
+    fn copy_from_recent_writes(&self, from: usize, to: usize) -> Option<usize> {
+        let since = {
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            copied.ranged(from, to)
+        };
+        if since == 0 { return None; }
+        let began = std::time::Instant::now();
+        let (now, written) = crate::watch::writes_since(from, to, true, since)?;
+        self.note_watched(from, to);
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = copied.ranged(from, to);
+        if ranged < since { return None; }
+        self.forget_refresh();
+        let (runs, pages) = recent::plan(self.start as usize..(self.start + self.len) as usize,
+            from..to, &mut copied.pages, ranged, now, &written);
+        let bytes = self.finish_watched_copy(&mut copied, from, to, now, runs, pages);
+        recent::count(to.div_ceil(PAGE) - from / PAGE, written.len(), began.elapsed());
+        Some(bytes)
+    }
+
+    /// The caller holds the copy's page stamps until the bytes, their
+    /// partial-page receipt and the device upload bookkeeping all agree.
+    fn finish_watched_copy(&self, copied: &mut Copied, from: usize, to: usize, now: u64,
+        runs: Vec<(usize, usize, bool)>, again_at: Vec<(usize, u64)>) -> usize {
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         if refresh_split() {
             for &(a, b, known) in &runs {
@@ -4927,11 +5151,7 @@ impl Shadow {
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let ranged = &mut copied.ranges;
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+            copied.ranges.note(from, to, now);
         }
         bytes
     }
@@ -5175,6 +5395,16 @@ impl Shadow {
     /// Whether shaders were ever declared to write it.
     pub(crate) fn written(&self) -> bool {
         self.written.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn saw_unordered_view(&self) {
+        self.unordered_view.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn read_only_refresh(&self) -> bool {
+        !self.written() && !self.unordered_view.load(Ordering::Acquire)
+            && !self.changes_only.load(Ordering::Relaxed) && self.place.is_none() && !self.mapped
+            && !self.writes_pending()
     }
 
     /// `bytes` were put into title memory at `address`, and the submission

@@ -38,17 +38,32 @@ impl Epochs {
     }
 
     pub(super) fn records(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.collect_records::<false>(first, last, 0)
+    }
+
+    /// A nonzero receipt covers every requested byte. A block whose newest
+    /// write predates it need not contribute even its list of occupied pages.
+    pub(super) fn records_after(&self, first: usize, last: usize, taken: u64) -> Vec<(usize, u64)> {
+        self.collect_records::<true>(first, last, taken)
+    }
+
+    fn collect_records<const FILTER: bool>(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
         let mut records = Vec::new();
         if first >= last { return records; }
         match self {
-            Self::Tree(tree) => records.extend(tree.range(first..last).map(|(&p, &v)| (p, v))),
+            Self::Tree(tree) => records.extend(tree.range(first..last).filter_map(|(&p, &v)| {
+                (!FILTER || v > since).then_some((p, v))
+            })),
             Self::Blocks(blocks) => {
                 for (&key, block) in blocks.range(first / PAGES..=(last - 1) / PAGES) {
+                    if FILTER && block.newest <= since { continue; }
                     let base = key * PAGES;
                     let mut bits = block.between(first, last, base);
                     while bits != 0 {
                         let i = bits.trailing_zeros() as usize;
-                        records.push((base + i, block.pages[i]));
+                        if !FILTER || block.pages[i] > since {
+                            records.push((base + i, block.pages[i]));
+                        }
                         bits &= bits - 1;
                     }
                 }
@@ -107,6 +122,9 @@ mod tests {
             for len in [0, 1, 2, 63, 64, 65, 128] {
                 assert_eq!(blocks.records(first, first + len), tree.records(first, first + len));
                 for ranged in [0, 3, 8, 12] {
+                    let recent: Vec<_> = tree.records(first, first + len).into_iter().filter(|&(_, time)| time > ranged).collect();
+                    assert_eq!(blocks.records_after(first, first + len, ranged), recent);
+                    assert_eq!(tree.records_after(first, first + len, ranged), recent);
                     for mut taken in [vec![0; len], vec![3; len], vec![12; len]] {
                         if len > 1 { taken[len - 1] = 7; }
                         assert_eq!(blocks.unchanged(first, &taken, ranged), tree.unchanged(first, &taken, ranged));
