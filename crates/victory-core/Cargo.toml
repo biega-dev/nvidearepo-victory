@@ -20,6 +20,8 @@ tempfile.workspace = true
 [features]
 # Lets `VICTORY_LOG` enable debug and trace output.
 diagnostics = []
+# Distributed executables find source trees by their marker on the user's machine.
+portable = []
 
 [lints]
 workspace = true

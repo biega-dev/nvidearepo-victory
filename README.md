@@ -1,8 +1,32 @@
 # VIctory on NVIDIA
 
-## Quick start: how to run it
+## Ryzen 7 3700X and RTX 3070 release
 
-**The easy way: one file, nothing to build**
+Download [victory.exe](https://github.com/biega-dev/nvidearepo-victory/releases/latest/download/victory.exe),
+put it beside `game_scarlett_master.exe` in your own game folder, and double-click it.
+If you already have a `victory.exe` you want to keep, name the download
+`victory-rtx3070.exe`. Both names start the same profile.
+
+The release starts in Series S, 1280×720 upscaled to 1920×1080 with DLSS
+Quality, with frame generation off. The 30 FPS setting is a cap. The
+reference renderer averaged 10.85 rendered FPS in a 50.07-second cell
+sample on a Ryzen 7 3700X and RTX 3070 with 8 GB of VRAM.
+
+On first launch the program prepares Microsoft's Direct3D 12 runtime in
+`victory-d3d12-614` beside the executable. It reuses a matching local
+runtime or downloads the pinned Microsoft package from NuGet. Allow
+NVIDIA's first-launch download if you want DLSS and its files are absent.
+F1 saves this edition's settings under
+`%LOCALAPPDATA%\victory\victory-settings-rtx3070.txt`. Saves and caches
+use the regular VIctory locations.
+
+To build the published edition, check out its release tag and run
+`cargo build --locked --release -p victory --features rtx3070-release`
+on Windows x64. The executable is in `target\release`.
+
+## Upstream NVIDIA quick start
+
+**Upstream release**
 
 1. Download `victory.exe` from the
    [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
@@ -15,8 +39,8 @@
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
   and are not part of this program; say no and the game still runs, with its
   own upscaling and no frame generation.
-- Nothing is written into your game folder: settings, saves, caches, logs and
-  NVIDIA's files are kept under `%LOCALAPPDATA%\victory`.
+- Settings, saves, caches, logs and NVIDIA's files are kept under
+  `%LOCALAPPDATA%\victory`.
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
   contain no game files.

@@ -26,4 +26,8 @@ unsafe impl Sync for SdkPath {}
 
 /// Where `D3D12Core.dll` is, relative to the exe.
 #[unsafe(no_mangle)]
-pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
+pub static D3D12SDKPath: SdkPath = if cfg!(feature = "rtx3070-release") {
+    SdkPath(c".\\victory-d3d12-614\\".as_ptr())
+} else {
+    SdkPath(c".\\D3D12\\".as_ptr())
+};
